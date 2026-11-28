@@ -35,6 +35,7 @@ type Mqtt struct {
 	Password   string
 	Qos        int
 	Ctx        context.Context
+	Cert       Tls  // Support mTLS
 }
 
 type Config struct {
@@ -53,13 +54,18 @@ func NewConfig() *Config {
 	clientCrt := flag.String("client_crt", lookupEnvOrString("CLIENT_CRT", "cert.pem"), "client certificate file to TLS connection")
 	clientKey := flag.String("client_key", lookupEnvOrString("CLIENT_KEY", "key.pem"), "client key file to TLS connection")
 	serverCA := flag.String("server_ca", lookupEnvOrString("SERVER_CA", "rootCA.pem"), "server CA file to TLS connection")
-	mqttUrl := flag.String("mqtt_url", lookupEnvOrString("MQTT_URL", "tcp://localhost:1883"), "url for mqtt server")
+	// Removed default local value of MQTT_URL
+	mqttUrl := flag.String("mqtt_url", lookupEnvOrString("MQTT_URL", ""), "url for mqtt server") 
 	mqttsUrl := flag.String("mqtts_url", lookupEnvOrString("MQTTS_URL", ""), "url for mqtts server")
 	mqttsSkipVerify := flag.Bool("mqtts_skip_verify", lookupEnvOrBool("MQTTS_SKIP_VERIFY", false), "skip verification of server certificate for mqtts")
 	mqttClientId := flag.String("mqtt_client_id", lookupEnvOrString("MQTT_CLIENT_ID", "mqtt-adapter"), "client id for mqtt")
 	mqttUsername := flag.String("mqtt_username", lookupEnvOrString("MQTT_USERNAME", "oktopusController"), "username for mqtt")
 	mqttQos := flag.Int("mqtt_qos", lookupEnvOrInt("MQTT_QOS", 1), "quality of service for mqtt")
 	flHelp := flag.Bool("help", false, "Help")
+	// Support mTLS
+	mqttClientCrt := flag.String("mqtt_client_crt", lookupEnvOrString("MQTT_CLIENT_CRT", ""), "client cert for mTLS to MQTT broker")   
+	mqttClientKey := flag.String("mqtt_client_key", lookupEnvOrString("MQTT_CLIENT_KEY", ""), "client key for mTLS to MQTT broker")  
+	mqttServerCA  := flag.String("mqtt_server_ca",  lookupEnvOrString("MQTT_SERVER_CA",  ""), "server CA for MQTT broker verification")
 
 	/*
 		App variables priority:
@@ -97,6 +103,11 @@ func NewConfig() *Config {
 			Username:   *mqttUsername,
 			Ctx:        ctx,
 			Qos:        *mqttQos,
+			Cert: Tls{ // Support mTLS
+				CertFile: *mqttClientCrt,
+				KeyFile:  *mqttClientKey,
+				CaFile:   *mqttServerCA,
+			},
 		},
 	}
 }
