@@ -3,10 +3,12 @@ package bridge
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509" // Support mTLS
 	"encoding/json"
 	"log"
 	"net"
 	"net/url"
+	"os" // Support mTLS
 	"strings"
 	"time"
 
@@ -69,6 +71,30 @@ func (b *Bridge) StartBridge(serverUrl, clientId string) {
 
 	pahoClientConfig := buildClientConfig(status, controller, apiMsg, clientId)
 
+	// Support mTLS begin
+	tlsCfg := &tls.Config{
+		InsecureSkipVerify: b.Mqtt.SkipVerify,
+	}
+
+	if b.Mqtt.Cert.CertFile != "" && b.Mqtt.Cert.KeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(b.Mqtt.Cert.CertFile, b.Mqtt.Cert.KeyFile)
+		if err != nil {
+			log.Fatalf("failed to load client cert/key: %v", err)
+		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	}
+
+	if b.Mqtt.Cert.CaFile != "" {
+		caPem, err := os.ReadFile(b.Mqtt.Cert.CaFile)
+		if err != nil {
+			log.Fatalf("failed to read CA file: %v", err)
+		}
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(caPem)
+		tlsCfg.RootCAs = pool
+	}
+	// Support mTLS end
+
 	autopahoClientConfig := autopaho.ClientConfig{
 		BrokerUrls: []*url.URL{
 			broker,
@@ -84,9 +110,7 @@ func (b *Bridge) StartBridge(serverUrl, clientId string) {
 			log.Printf("Error while attempting connection: %s\n", err)
 		},
 		ClientConfig: *pahoClientConfig,
-		TlsCfg: &tls.Config{
-			InsecureSkipVerify: b.Mqtt.SkipVerify,
-		},
+		TlsCfg:       tlsCfg,
 	}
 
 	b.setMqttPassword()
