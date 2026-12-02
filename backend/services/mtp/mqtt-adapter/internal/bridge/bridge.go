@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OktopUSP/oktopus/backend/services/mqtt-adapter/internal/config"
@@ -45,6 +46,10 @@ type Bridge struct {
 	Mqtt config.Mqtt
 	kv   jetstream.KeyValue
 	Ctx  context.Context
+	// Devices whose last uplink used the MQTT 3.1.1 "reply-to=" topic
+	// encoding. Everything else is treated as MQTT 5, which matches its exact
+	// agent topic and would never receive a "/reply-to=" suffixed publish.
+	legacyAgents sync.Map
 }
 
 func NewBridge(p Publisher, s Subscriber, ctx context.Context, m config.Mqtt, kv jetstream.KeyValue) *Bridge {
@@ -124,14 +129,11 @@ func (b *Bridge) natsMessageHandler(cm *autopaho.ConnectionManager) {
 	b.Sub(NATS_MQTT_ADAPTER_SUBJECT_PREFIX+"*.api", func(m *nats.Msg) {
 
 		log.Printf("Received message on api subject")
-		// MQTT 3.1.1 agents cannot see the MQTT5 ResponseTopic property, so
-		// also embed it as a reply-to= topic suffix; obuspa parses that and
-		// publishes its response onto the api path instead of the controller
-		// topic (which would route to .info and never reach the API waiter).
-		apiRespTopic := "oktopus/usp/v1/api/" + getDeviceFromSubject(m.Subject)
+		device := getDeviceFromSubject(m.Subject)
+		apiRespTopic := "oktopus/usp/v1/api/" + device
 		cm.Publish(b.Ctx, &paho.Publish{
 			QoS:     byte(b.Mqtt.Qos),
-			Topic:   resolveAgentTopic(getDeviceFromSubject(m.Subject)) + "/reply-to=" + url.QueryEscape(apiRespTopic),
+			Topic:   b.apiRequestTopic(device, apiRespTopic),
 			Payload: m.Data,
 			Properties: &paho.PublishProperties{
 				ResponseTopic: apiRespTopic,
@@ -182,14 +184,38 @@ func resolveAgentTopic(device string) string {
 	return MQTT_TOPIC_PREFIX + "v1/agent/" + device
 }
 
+// apiRequestTopic returns the downlink topic for an API request. MQTT 3.1.1
+// agents cannot see the ResponseTopic property, so they get the response topic
+// as a "/reply-to=" suffix (TR-369 R-MQTT.24) and answer on the api path
+// instead of their controller topic, which would never reach the API waiter.
+func (b *Bridge) apiRequestTopic(device, apiRespTopic string) string {
+	topic := resolveAgentTopic(device)
+	if _, legacy := b.legacyAgents.Load(device); legacy {
+		topic += "/reply-to=" + url.QueryEscape(apiRespTopic)
+	}
+	return topic
+}
+
+func (b *Bridge) trackProtocolVersion(p *paho.Publish) {
+	if device, ok := replyToDevice(getDeviceFromTopic(p.Topic)); ok {
+		b.legacyAgents.Store(device, struct{}{})
+		return
+	}
+	if p.Properties != nil && p.Properties.ResponseTopic != "" {
+		b.legacyAgents.Delete(getDeviceFromTopic(p.Properties.ResponseTopic))
+	}
+}
+
 func (b *Bridge) mqttMessageHandler(status, controller, apiMsg chan *paho.Publish) {
 	for {
 		select {
 		case d := <-status:
 			b.Pub(NATS_MQTT_SUBJECT_PREFIX+resolveDeviceFromTopic(d.Topic)+".status", d.Payload)
 		case c := <-controller:
+			b.trackProtocolVersion(c)
 			b.Pub(NATS_MQTT_SUBJECT_PREFIX+resolveDeviceFromTopic(c.Topic)+".info", c.Payload)
 		case a := <-apiMsg:
+			b.trackProtocolVersion(a)
 			b.Pub(DEVICE_SUBJECT_PREFIX+resolveDeviceFromTopic(a.Topic)+".api", a.Payload)
 		}
 	}
@@ -205,15 +231,22 @@ func getDeviceFromTopic(topic string) string {
 // MQTT topic whose last segment may be an MQTT 3.1.1
 // "reply-to=<url-encoded agent topic>" marker.
 func resolveDeviceFromTopic(topic string) string {
-	device := getDeviceFromTopic(topic)
-	if strings.HasPrefix(device, "reply-to=") {
-		decoded, err := url.QueryUnescape(strings.TrimPrefix(device, "reply-to="))
-		if err == nil {
-			parts := strings.Split(decoded, "/")
-			return parts[len(parts)-1]
-		}
+	segment := getDeviceFromTopic(topic)
+	if device, ok := replyToDevice(segment); ok {
+		return device
 	}
-	return device
+	return segment
+}
+
+func replyToDevice(segment string) (string, bool) {
+	if !strings.HasPrefix(segment, "reply-to=") {
+		return "", false
+	}
+	decoded, err := url.QueryUnescape(strings.TrimPrefix(segment, "reply-to="))
+	if err != nil {
+		return "", false
+	}
+	return getDeviceFromTopic(decoded), true
 }
 
 func subscribe(ctx context.Context, qos int, c *autopaho.ConnectionManager) {
