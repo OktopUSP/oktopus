@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"github.com/leandrofars/oktopus/internal/natstoken"
 	"io"
 	"log"
 	"net/http"
@@ -352,7 +353,7 @@ func (a *Api) setDeviceAlias(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, err = bridge.NatsReq[[]byte](local.NATS_ADAPTER_SUBJECT+id+".device.alias", payload, w, a.nc)
+	_, err = bridge.NatsReq[[]byte](local.NATS_ADAPTER_SUBJECT+natstoken.Encode(id)+".device.alias", payload, w, a.nc)
 	if err != nil {
 		return
 	}

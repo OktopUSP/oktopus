@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"github.com/leandrofars/oktopus/internal/natstoken"
 	"log"
 	"net/http"
 
@@ -58,8 +59,8 @@ func (a *Api) deviceFwUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data, err := bridge.NatsUspInteraction(
-		local.DEVICE_SUBJECT_PREFIX+sn+".api",
-		mtp+"-adapter.usp.v1."+sn+".api",
+		local.DEVICE_SUBJECT_PREFIX+natstoken.Encode(sn)+".api",
+		mtp+"-adapter.usp.v1."+natstoken.Encode(sn)+".api",
 		protoRecord,
 		w,
 		a.nc,

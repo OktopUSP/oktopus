@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"oktopUSP/backend/services/acs/internal/auth"
 	"oktopUSP/backend/services/acs/internal/cwmp"
+	"oktopUSP/backend/services/acs/internal/natstoken"
 	"time"
 
 	"github.com/oleiade/lane"
@@ -77,7 +78,7 @@ func (h *Handler) CwmpHandler(w http.ResponseWriter, r *http.Request) {
 				Queue:                lane.NewQueue(),
 				DataModel:            Inform.GetDataModelType(),
 			}
-			h.pub(NATS_CWMP_SUBJECT_PREFIX+sn+".info", tmp)
+			h.pub(NATS_CWMP_SUBJECT_PREFIX+natstoken.Encode(sn)+".info", tmp)
 		}
 
 		cpe.ConnectionRequestURL = Inform.GetConnectionRequest() // Update connection request URL, in case the CPE changed IP

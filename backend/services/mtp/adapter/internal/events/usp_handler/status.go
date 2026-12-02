@@ -1,6 +1,7 @@
 package usp_handler
 
 import (
+	"github.com/OktopUSP/oktopus/backend/services/mtp/adapter/internal/natstoken"
 	"log"
 	"strconv"
 
@@ -50,7 +51,7 @@ func (h *Handler) deviceOnline(device, mtp string) {
 		log.Fatalln("Failed to encode tr369 record:", err)
 	}
 
-	err = h.nc.Publish(mtp+"-adapter.usp.v1."+device+".info", tr369Message)
+	err = h.nc.Publish(mtp+"-adapter.usp.v1."+natstoken.Encode(device)+".info", tr369Message)
 	if err != nil {
 		log.Printf("Failed to publish online device message: %v", err)
 	}

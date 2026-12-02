@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"github.com/OktopUSP/oktopus/backend/services/mtp/adapter/internal/natstoken"
 	"log"
 	"strings"
 
@@ -47,7 +48,7 @@ func StartEventsListener(ctx context.Context, js jetstream.JetStream, uspHandler
 
 				subject := strings.Split(msg.Subject(), ".")
 				msgType := subject[len(subject)-1]
-				device := subject[len(subject)-2]
+				device := natstoken.Decode(subject[len(subject)-2])
 
 				switch msgType {
 				case "status":
@@ -90,7 +91,7 @@ func StartEventsListener(ctx context.Context, js jetstream.JetStream, uspHandler
 
 				subject := strings.Split(msg.Subject(), ".")
 				msgType := subject[len(subject)-1]
-				device := subject[len(subject)-2]
+				device := natstoken.Decode(subject[len(subject)-2])
 
 				switch msgType {
 				case "status":
