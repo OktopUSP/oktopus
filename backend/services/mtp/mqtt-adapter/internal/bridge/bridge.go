@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -151,12 +150,11 @@ func (b *Bridge) natsMessageHandler(cm *autopaho.ConnectionManager) {
 		}
 		defer conn.Close()
 
-		info, err := tcpInfo(conn.(*net.TCPConn))
+		rtt, err := tcpRTT(conn.(*net.TCPConn))
 		if err != nil {
 			respondMsg(msg.Respond, 500, err.Error())
 			return
 		}
-		rtt := time.Duration(info.Rtt) * time.Microsecond
 
 		respondMsg(msg.Respond, 200, rtt/1000)
 	})
@@ -306,25 +304,6 @@ func respondMsg(respond func(data []byte) error, code int, msgData any) {
 	}
 
 	respond([]byte(msg))
-}
-
-func tcpInfo(conn *net.TCPConn) (*unix.TCPInfo, error) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return nil, err
-	}
-
-	var info *unix.TCPInfo
-	ctrlErr := raw.Control(func(fd uintptr) {
-		info, err = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
-	})
-	switch {
-	case ctrlErr != nil:
-		return nil, ctrlErr
-	case err != nil:
-		return nil, err
-	}
-	return info, nil
 }
 
 func (b *Bridge) setMqttPassword() {
