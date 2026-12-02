@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"github.com/OktopUSP/oktopus/backend/services/mtp/ws-adapter/internal/natstoken"
 	"log"
 	"net"
 	"reflect"
@@ -122,7 +123,7 @@ func (b *Bridge) StartBridge(port string, tls bool) {
 							log.Println(err)
 							continue
 						}
-						b.Pub(DEVICE_SUBJECT_PREFIX+device+".api", wsMsg)
+						b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(device)+".api", wsMsg)
 						continue
 					}
 
@@ -143,7 +144,7 @@ func (b *Bridge) subscribe(wc *websocket.Conn) {
 		log.Printf("Received message on info subject")
 
 		subj := strings.Split(msg.Subject, ".")
-		device := subj[len(subj)-2]
+		device := natstoken.Decode(subj[len(subj)-2])
 
 		b.NewDevQMutex.Lock()
 		b.NewDeviceQueue[device] = ""
@@ -207,7 +208,7 @@ func respondMsg(respond func(data []byte) error, code int, msgData any) {
 
 func (b *Bridge) newDeviceMsgHandler(wc *websocket.Conn, device string, msg []byte) {
 	log.Printf("New device %s response", device)
-	b.Pub(NATS_WS_SUBJECT_PREFIX+device+".info", msg)
+	b.Pub(NATS_WS_SUBJECT_PREFIX+natstoken.Encode(device)+".info", msg)
 
 	b.NewDevQMutex.Lock()
 	delete(b.NewDeviceQueue, device)
@@ -221,7 +222,7 @@ func (b *Bridge) statusMsgHandler(wsMsg []byte) {
 		log.Println("Websockets Text Message is not about devices status")
 		return
 	}
-	b.Pub(NATS_WS_SUBJECT_PREFIX+deviceStatus.Eid+".status", []byte(deviceStatus.Status))
+	b.Pub(NATS_WS_SUBJECT_PREFIX+natstoken.Encode(deviceStatus.Eid)+".status", []byte(deviceStatus.Status))
 }
 
 func (b *Bridge) urlBuild(tls bool, port string) string {

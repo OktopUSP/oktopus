@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"github.com/oktopUSP/oktopus/backend/services/mtp/stomp-adapter/internal/natstoken"
 	"log"
 	"net"
 	"strings"
@@ -98,7 +99,7 @@ func (b *Bridge) StartBridge() {
 						device := deviceQueue[len(deviceQueue)-1]
 						status := fmtBody[1]
 						log.Println("Device:", device, "Status:", status)
-						b.Pub(NATS_STOMP_SUBJECT_PREFIX+device+".status", []byte(status))
+						b.Pub(NATS_STOMP_SUBJECT_PREFIX+natstoken.Encode(device)+".status", []byte(status))
 					} else {
 						log.Println("Invalid status message", body)
 					}
@@ -130,7 +131,7 @@ func (b *Bridge) subscribe(st *stomp.Conn) {
 		log.Printf("Received message on info subject")
 
 		subj := strings.Split(msg.Subject, ".")
-		device := subj[len(subj)-2]
+		device := natstoken.Decode(subj[len(subj)-2])
 
 		deviceInfoQueue := STOMP_QUEUE_PREFIX + "controller/" + device + "/info"
 
@@ -155,7 +156,7 @@ func (b *Bridge) subscribe(st *stomp.Conn) {
 		case data := <-sub.C:
 			body := data.Body
 			log.Println("Received message answer")
-			err = b.Pub(NATS_STOMP_SUBJECT_PREFIX+device+".info", body)
+			err = b.Pub(NATS_STOMP_SUBJECT_PREFIX+natstoken.Encode(device)+".info", body)
 			if err != nil {
 				log.Printf("send nats msg error: %q", err)
 			}
@@ -170,7 +171,7 @@ func (b *Bridge) subscribe(st *stomp.Conn) {
 		log.Printf("Received message on api subject")
 
 		subj := strings.Split(msg.Subject, ".")
-		device := subj[len(subj)-2]
+		device := natstoken.Decode(subj[len(subj)-2])
 
 		deviceApiQueue := STOMP_QUEUE_PREFIX + "controller/" + device + "/api"
 
@@ -194,7 +195,7 @@ func (b *Bridge) subscribe(st *stomp.Conn) {
 		select {
 		case data := <-sub.C:
 			body := data.Body
-			err = b.Pub(DEVICE_SUBJECT_PREFIX+device+".api", body)
+			err = b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(device)+".api", body)
 			if err != nil {
 				log.Printf("send nats msg error: %q", err)
 			}

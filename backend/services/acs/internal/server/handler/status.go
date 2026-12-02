@@ -2,6 +2,7 @@ package handler
 
 import (
 	"log"
+	"oktopUSP/backend/services/acs/internal/natstoken"
 	"time"
 )
 
@@ -17,7 +18,7 @@ func (h *Handler) HandleCpeStatus() {
 			if time.Since(h.Cpes[cpe].LastConnection) > h.acsConfig.KeepAliveInterval {
 				log.Printf("LastConnection: %s, KeepAliveInterval: %s", h.Cpes[cpe].LastConnection, h.acsConfig.KeepAliveInterval)
 				log.Println("CPE", cpe, "is offline")
-				h.pub("cwmp.v1."+cpe+".status", []byte("0"))
+				h.pub("cwmp.v1."+natstoken.Encode(cpe)+".status", []byte("0"))
 				delete(h.Cpes, cpe)
 				break
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"github.com/OktopUSP/oktopus/backend/services/mqtt-adapter/internal/natstoken"
 	"log"
 	"net"
 	"net/url"
@@ -164,8 +165,7 @@ func (b *Bridge) natsMessageHandler(cm *autopaho.ConnectionManager) {
 
 func getDeviceFromSubject(subject string) string {
 	paths := strings.Split(subject, ".")
-	device := paths[len(paths)-2]
-	return device
+	return natstoken.Decode(paths[len(paths)-2])
 }
 
 // resolveAgentTopic maps a NATS-subject device segment to the MQTT agent
@@ -208,13 +208,13 @@ func (b *Bridge) mqttMessageHandler(status, controller, apiMsg chan *paho.Publis
 	for {
 		select {
 		case d := <-status:
-			b.Pub(NATS_MQTT_SUBJECT_PREFIX+resolveDeviceFromTopic(d.Topic)+".status", d.Payload)
+			b.Pub(NATS_MQTT_SUBJECT_PREFIX+natstoken.Encode(resolveDeviceFromTopic(d.Topic))+".status", d.Payload)
 		case c := <-controller:
 			b.trackProtocolVersion(c)
-			b.Pub(NATS_MQTT_SUBJECT_PREFIX+resolveDeviceFromTopic(c.Topic)+".info", c.Payload)
+			b.Pub(NATS_MQTT_SUBJECT_PREFIX+natstoken.Encode(resolveDeviceFromTopic(c.Topic))+".info", c.Payload)
 		case a := <-apiMsg:
 			b.trackProtocolVersion(a)
-			b.Pub(DEVICE_SUBJECT_PREFIX+resolveDeviceFromTopic(a.Topic)+".api", a.Payload)
+			b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(resolveDeviceFromTopic(a.Topic))+".api", a.Payload)
 		}
 	}
 }

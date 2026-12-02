@@ -6,6 +6,7 @@ package reqs
 import (
 	"context"
 	"encoding/json"
+	"github.com/OktopUSP/oktopus/backend/services/mtp/adapter/internal/natstoken"
 	"log"
 	"strings"
 
@@ -26,7 +27,7 @@ func StartRequestsListener(ctx context.Context, nc *nats.Conn, db db.Database) {
 
 	nc.QueueSubscribe(local.ADAPTER_SUBJECT+"*.device", local.ADAPTER_QUEUE, func(msg *nats.Msg) {
 		subject := strings.Split(msg.Subject, ".")
-		device := subject[len(subject)-2]
+		device := natstoken.Decode(subject[len(subject)-2])
 
 		deviceInfo, err := db.RetrieveDevice(device)
 		if deviceInfo.SN != "" {
@@ -209,7 +210,7 @@ func StartRequestsListener(ctx context.Context, nc *nats.Conn, db db.Database) {
 
 	nc.QueueSubscribe(local.ADAPTER_SUBJECT+"*.device.alias", local.ADAPTER_QUEUE, func(msg *nats.Msg) {
 		subject := strings.Split(msg.Subject, ".")
-		device := subject[len(subject)-3]
+		device := natstoken.Decode(subject[len(subject)-3])
 
 		err := db.SetDeviceAlias(device, string(msg.Data))
 		if err != nil {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"github.com/leandrofars/oktopus/internal/natstoken"
 	"net/http"
 
 	"github.com/gorilla/mux"
@@ -83,7 +84,7 @@ func isDeviceOnline(w http.ResponseWriter, deviceStatus entity.Status) bool {
 
 func getDeviceInfo(w http.ResponseWriter, sn string, nc *nats.Conn) (device *entity.Device, err error) {
 	msg, err := bridge.NatsReq[entity.Device](
-		local.NATS_ADAPTER_SUBJECT+sn+".device",
+		local.NATS_ADAPTER_SUBJECT+natstoken.Encode(sn)+".device",
 		[]byte(""),
 		w,
 		nc,

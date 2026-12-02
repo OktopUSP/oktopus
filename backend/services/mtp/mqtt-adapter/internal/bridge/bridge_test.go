@@ -54,3 +54,10 @@ func TestResolveDeviceFromTopic(t *testing.T) {
 		}
 	}
 }
+
+func TestGetDeviceFromSubjectDecodesDottedEndpointID(t *testing.T) {
+	subject := NATS_MQTT_ADAPTER_SUBJECT_PREFIX + "os::000F94-AM%2ETEST123.api"
+	if got := getDeviceFromSubject(subject); got != "os::000F94-AM.TEST123" {
+		t.Fatalf("got %q", got)
+	}
+}

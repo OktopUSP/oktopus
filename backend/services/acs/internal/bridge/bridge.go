@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"oktopUSP/backend/services/acs/internal/config"
+	"oktopUSP/backend/services/acs/internal/natstoken"
 	"oktopUSP/backend/services/acs/internal/server/handler"
 	"strings"
 	"time"
@@ -138,8 +139,7 @@ func respondMsg(respond func(data []byte) error, code int, msgData any) {
 
 func getDeviceFromSubject(subject string) string {
 	paths := strings.Split(subject, ".")
-	device := paths[len(paths)-2]
-	return device
+	return natstoken.Decode(paths[len(paths)-2])
 }
 
 func tcpInfo(conn *net.TCPConn) (*unix.TCPInfo, error) {

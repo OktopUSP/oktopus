@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"github.com/leandrofars/oktopus/internal/natstoken"
 	"io"
 	"net/http"
 
@@ -157,7 +158,7 @@ func cwmpInteraction[T cwmp.SetParameterValuesResponse | cwmp.SoapEnvelope | cwm
 	var response T
 
 	data, err := bridge.NatsCwmpInteraction(
-		n.NATS_CWMP_ADAPTER_SUBJECT_PREFIX+sn+".api",
+		n.NATS_CWMP_ADAPTER_SUBJECT_PREFIX+natstoken.Encode(sn)+".api",
 		payload,
 		w,
 		nc,
