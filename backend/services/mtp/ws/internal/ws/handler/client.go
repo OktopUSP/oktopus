@@ -3,6 +3,7 @@ package handler
 import (
 	"log"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/OktopUSP/oktopus/ws/internal/usp_record"
@@ -17,10 +18,13 @@ const (
 	writeWait = 30 * time.Second
 
 	// Time allowed to read the next pong message from the peer.
-	pongWait = 10 * time.Second
+	// 60 s instead of 10 s. With 10 s and a ping every 9 s an agent had only ~1 s to answer a ping;
+	// a CPE with a saturated uplink (bufferbloat, DOCSIS) was dropped right away and reconnected.
+	// It also lowers the ping rate with 10 000 agents from ~1100/s to ~330/s.
+	pongWait = 60 * time.Second
 
 	// Send pings to peer with this period. Must be less than pongWait.
-	pingPeriod = (pongWait * 9) / 10
+	pingPeriod = 30 * time.Second
 
 	// Maximum message size allowed from peer.
 	//maxMessageSize = 512
@@ -30,11 +34,12 @@ const (
 
 	// USP specification version
 	uspVersion = "v1.usp"
+
+	// send buffer of the controller connection (agents: 256)
+	controllerSendBuffer = 16384
 )
 
 var (
-	newline  = []byte{'\n'}
-	space    = []byte{' '}
 	upgrader = websocket.Upgrader{
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
@@ -54,6 +59,9 @@ type Client struct {
 
 	// Buffered channel of outbound messages.
 	send chan message
+
+	// send was closed (only the hub closes it, exactly once)
+	closed atomic.Bool
 }
 
 // readPump pumps messages from the websocket connection to the hub.
@@ -122,21 +130,12 @@ func (c *Client) writePump() {
 				return
 			}
 
-			w, err := c.conn.NextWriter(message.msgType)
-			if err != nil {
-				return
-			}
-			w.Write(message.data)
-
-			// Add queued messages to the current websocket message.
-			n := len(c.send)
-			for i := 0; i < n; i++ {
-				w.Write(newline)
-				send := <-c.send
-				w.Write(send.data)
-			}
-
-			if err := w.Close(); err != nil {
+			// One frame per message. The gorilla chat example appends queued messages to the current
+			// frame separated by "\n", which is meant for text chat. With a buffered send channel several
+			// messages are often queued under load: binary USP records and JSON status messages were glued
+			// into one frame that the ws-adapter could not split again (lost responses -> REST 504/500,
+			// lost "online" status).
+			if err := c.conn.WriteMessage(message.msgType, message.data); err != nil {
 				return
 			}
 		case <-ticker.C:
@@ -181,7 +180,9 @@ func ServeController(
 		return
 	}
 
-	client := &Client{hub: hub, eid: cEID, conn: conn, send: make(chan message)}
+	// Large buffer for the controller: status and responses of all agents go through it; when it
+	// is full the hub disconnects the controller and the whole USP path is down until it reconnects.
+	client := &Client{hub: hub, eid: cEID, conn: conn, send: make(chan message, controllerSendBuffer)}
 	client.hub.register <- client
 
 	go client.writePump()
@@ -234,7 +235,7 @@ func ServeAgent(
 		return
 	}
 
-	client := &Client{hub: hub, eid: deviceid, conn: conn, send: make(chan message)}
+	client := &Client{hub: hub, eid: deviceid, conn: conn, send: make(chan message, 256)}
 	client.hub.register <- client
 
 	// Allow collection of memory referenced by the caller by doing all work in
