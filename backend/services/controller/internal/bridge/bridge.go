@@ -9,9 +9,12 @@ import (
 
 	"github.com/leandrofars/oktopus/internal/entity"
 	local "github.com/leandrofars/oktopus/internal/nats"
+	"github.com/leandrofars/oktopus/internal/usp/usp_msg"
+	"github.com/leandrofars/oktopus/internal/usp/usp_record"
 	"github.com/leandrofars/oktopus/internal/utils"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
+	"google.golang.org/protobuf/proto"
 )
 
 var errNatsMsgReceivedWithErrorData = errors.New("Nats message received with error data")
@@ -36,35 +39,26 @@ func NatsUspInteraction(
 	nc *nats.Conn,
 ) ([]byte, error) {
 
-	var answer []byte
-
 	log.Println("Sending usp message")
 	log.Println("subSubj: ", subSubj)
 	log.Println("pubSubj: ", pubSubj)
 
+	// The subscription was never removed. Every REST request to a device left a subscription with
+	// its channel (64 slots) behind; every later response of that device was delivered to all old
+	// channels (memory, NATS load, slow consumers). Also the first message on device.usp.v1.<eid>.api
+	// was taken as the response, so two concurrent requests to the same device got each other's
+	// response. Now: always unsubscribe, and only accept the response with the request's msg_id.
 	ch := make(chan *nats.Msg, 64)
-	done := make(chan error)
-	_, err := nc.ChanSubscribe(subSubj, ch)
+	sub, err := nc.ChanSubscribe(subSubj, ch)
 	if err != nil {
 		log.Println(err)
 		w.WriteHeader(http.StatusInternalServerError)
 		w.Write(utils.Marshall("Error to communicate with nats: " + err.Error()))
 		return []byte{}, err
 	}
+	defer sub.Unsubscribe()
 
-	go func() {
-		select {
-		case msg := <-ch:
-			log.Println("Received an usp message response")
-			answer = msg.Data
-			done <- nil
-		case <-time.After(local.NATS_REQUEST_TIMEOUT):
-			log.Println("usp message response timeout")
-			w.WriteHeader(http.StatusGatewayTimeout)
-			w.Write(utils.Marshall("usp message response timeout"))
-			done <- errNatsRequestTimeout
-		}
-	}()
+	wantId := uspMsgId(body)
 
 	err = nc.Publish(pubSubj, body)
 	if err != nil {
@@ -74,9 +68,43 @@ func NatsUspInteraction(
 		return nil, err
 	}
 
-	err = <-done
+	timeout := time.NewTimer(local.NATS_REQUEST_TIMEOUT)
+	defer timeout.Stop()
+	for {
+		select {
+		case msg := <-ch:
+			if wantId != "" {
+				if got := uspMsgId(msg.Data); got != wantId {
+					log.Printf("usp message with msg_id %q ignored, waiting for %q", got, wantId)
+					continue
+				}
+			}
+			log.Println("Received an usp message response")
+			return msg.Data, nil
+		case <-timeout.C:
+			log.Println("usp message response timeout")
+			w.WriteHeader(http.StatusGatewayTimeout)
+			w.Write(utils.Marshall("usp message response timeout"))
+			return nil, errNatsRequestTimeout
+		}
+	}
+}
 
-	return answer, err
+// uspMsgId returns the msg_id of a USP record (empty if it cannot be parsed)
+func uspMsgId(data []byte) string {
+	var record usp_record.Record
+	if proto.Unmarshal(data, &record) != nil {
+		return ""
+	}
+	ns := record.GetNoSessionContext()
+	if ns == nil {
+		return ""
+	}
+	var msg usp_msg.Msg
+	if proto.Unmarshal(ns.GetPayload(), &msg) != nil {
+		return ""
+	}
+	return msg.GetHeader().GetMsgId()
 }
 
 func NatsCustomReq[T entity.DataType](
