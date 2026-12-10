@@ -3,6 +3,7 @@ package handler
 import (
 	"encoding/json"
 	"log"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
@@ -32,6 +33,19 @@ type Hub struct {
 
 	// Unregister requests from clients.
 	unregister chan *Client
+
+	// status resync after the controller (re)connects
+	resync chan resyncReq
+
+	// agents that disconnected while no controller was connected (report "offline" later)
+	missedOffline map[string]struct{}
+}
+
+// report "online" for a device again to a specific controller
+type resyncReq struct {
+	eid    string
+	status string
+	ctrl   *Client
 }
 
 const (
@@ -63,6 +77,9 @@ func newHub() *Hub {
 		register:   make(chan *Client),
 		unregister: make(chan *Client),
 		clients:    make(map[string]*Client),
+		resync:     make(chan resyncReq),
+
+		missedOffline: make(map[string]struct{}),
 	}
 }
 
@@ -70,82 +87,128 @@ func (h *Hub) run() {
 	for {
 		select {
 		case client := <-h.register:
+			// Same EID already connected (CPE with a new WAN IP while the old TCP connection is still open,
+			// or the ws-adapter restarted): close the old connection. Before, it was only overwritten in the
+			// map, and its later unregister removed the NEW connection.
+			if old, ok := h.clients[client.eid]; ok && old != client {
+				log.Printf("EID %s reconnected, closing the old connection", client.eid)
+				h.drop(old)
+			}
 			// register new eid
 			h.clients[client.eid] = client
-			if client.eid != ceid{
+			if client.eid != ceid {
 				log.Printf("New device connected: %s", client.eid)
-				data, _ := json.Marshal(deviceStatus{client.eid, ONLINE})
-				msg := message{
-					from:    "WS server",
-					eid:     ceid,
-					data:    data,
-					msgType: websocket.TextMessage,
-				}
-				log.Printf("%++v", msg)
-				if c, ok := h.clients[msg.eid]; ok {
-					select {
-					// send message to receiver client
-					case c.send <- msg:
-						log.Printf("Sent a message %s --> %s", msg.from, msg.eid)
-					default:
-						// in case the msg sending fails, close the client connection
-						// because it means that the client is no longer active
-						log.Printf("Failed to send a msg to %s, disconnecting client...", msg.eid)
-						close(c.send)
-						delete(h.clients, c.eid)
+				h.status(client.eid, ONLINE)
+			} else {
+				log.Printf("New controller connected: %s", client.eid)
+				// Status messages sent while no controller was connected are lost (the hub drops them).
+				// So report "online" again for all connected agents, and "offline" for agents that left
+				// while no controller was connected.
+				reqs := make([]resyncReq, 0, len(h.clients)+len(h.missedOffline))
+				for eid := range h.clients {
+					if eid != ceid {
+						reqs = append(reqs, resyncReq{eid: eid, status: ONLINE, ctrl: client})
 					}
 				}
-			}else{
-				log.Printf("New controller connected: %s", client.eid)
+				for eid := range h.missedOffline {
+					if _, ok := h.clients[eid]; !ok {
+						reqs = append(reqs, resyncReq{eid: eid, status: OFFLINE, ctrl: client})
+					}
+				}
+				h.missedOffline = make(map[string]struct{})
+				if len(reqs) > 0 {
+					log.Printf("status resync: %d messages to the controller", len(reqs))
+					go h.feedResync(client, reqs)
+				}
 			}
 
 		case client := <-h.unregister:
-			// verify if eid exists
-			if _, ok := h.clients[client.eid]; ok {
-				// delete eid from map of connections
-				delete(h.clients, client.eid)
-				// close client messages receiving channel
-				close(client.send)
-			}
-			log.Println("Disconnected client", client.eid)
-			data, _ := json.Marshal(deviceStatus{client.eid, OFFLINE})
-			msg := message{
-				from:    "WS server",
-				eid:     ceid,
-				data:    data,
-				msgType: websocket.TextMessage,
-			}
-			if c, ok := h.clients[msg.eid]; ok {
-				select {
-				// send message to receiver client
-				case c.send <- msg:
-					log.Printf("Sent a message %s --> %s", msg.from, msg.eid)
-				default:
-					// in case the msg sending fails, close the client connection
-					// because it means that the client is no longer active
-					log.Printf("Failed to send a msg to %s, disconnecting client...", msg.eid)
-					close(c.send)
-					delete(h.clients, c.eid)
+			// Only unregister if exactly this connection is still registered. Otherwise (EID reconnected
+			// meanwhile, or the hub already dropped the client) remove nothing, do not close twice (panic)
+			// and do not report a wrong "offline".
+			if cur, ok := h.clients[client.eid]; ok && cur == client {
+				h.drop(client)
+				log.Println("Disconnected client", client.eid)
+				if client.eid != ceid {
+					h.status(client.eid, OFFLINE)
 				}
+			} else {
+				log.Println("Disconnected stale connection of", client.eid)
 			}
+
+		case r := <-h.resync:
+			if h.clients[ceid] != r.ctrl {
+				continue // controller reconnected meanwhile: its own resync is running
+			}
+			_, connected := h.clients[r.eid]
+			if (r.status == ONLINE) == connected { // only if still true
+				h.status(r.eid, r.status)
+			}
+
 		case message := <-h.broadcast:
-			log.Println("send message to", message.eid)
 			// verify if eid exists
 			if c, ok := h.clients[message.eid]; ok {
-				select {
-				// send message to receiver client
-				case c.send <- message:
-					log.Printf("Sent a message %s --> %s", message.from, message.eid)
-				default:
-					// in case the message sending fails, close the client connection
-					// because it means that the client is no longer active
-					log.Printf("Failed to send a message to %s, disconnecting client...", message.eid)
-					close(c.send)
-					delete(h.clients, c.eid)
-				}
+				h.send(c, message)
 			} else {
 				log.Printf("Message receiver not found: %s", message.eid)
 			}
 		}
 	}
+}
+
+// status reports online/offline of an agent to the controller
+func (h *Hub) status(eid, status string) {
+	c, ok := h.clients[ceid]
+	if !ok {
+		// no controller: the resync on the next connect reports online; remember offline
+		if status == OFFLINE {
+			h.missedOffline[eid] = struct{}{}
+		} else {
+			delete(h.missedOffline, eid)
+		}
+		return
+	}
+	data, _ := json.Marshal(deviceStatus{eid, status})
+	h.send(c, message{from: "WS server", eid: ceid, data: data, msgType: websocket.TextMessage})
+}
+
+// send does not block; if the buffer is full the receiver is disconnected
+func (h *Hub) send(c *Client, msg message) {
+	select {
+	case c.send <- msg:
+	default:
+		log.Printf("Failed to send a message to %s, disconnecting client...", c.eid)
+		h.drop(c)
+		if c.eid != ceid {
+			h.status(c.eid, OFFLINE)
+		}
+	}
+}
+
+// drop unregisters a client and closes its send channel exactly once (writePump then closes the connection)
+func (h *Hub) drop(c *Client) {
+	if cur, ok := h.clients[c.eid]; ok && cur == c {
+		delete(h.clients, c.eid)
+	}
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.send)
+	}
+}
+
+// feedResync feeds the status resync throttled (controller buffer at most half full)
+func (h *Hub) feedResync(ctrl *Client, reqs []resyncReq) {
+	t := time.Now()
+	for _, r := range reqs {
+		for len(ctrl.send) > cap(ctrl.send)/2 {
+			if ctrl.closed.Load() {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if ctrl.closed.Load() {
+			return
+		}
+		h.resync <- r
+	}
+	log.Printf("status resync done: %d messages in %s", len(reqs), time.Since(t).Round(time.Millisecond))
 }
