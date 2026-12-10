@@ -2,6 +2,7 @@ package nats
 
 import (
 	"log"
+	nurl "net/url"
 	"time"
 
 	"github.com/OktopUSP/oktopus/backend/services/mtp/ws-adapter/internal/config"
@@ -28,7 +29,7 @@ func StartNatsClient(c config.Nats) (
 
 	opts := defineOptions(c)
 
-	log.Printf("Connecting to NATS server %s", c.Url)
+	log.Printf("Connecting to NATS server %s", redactURL(c.Url))
 
 	for {
 		nc, err = nats.Connect(c.Url, opts...)
@@ -38,7 +39,7 @@ func StartNatsClient(c config.Nats) (
 		}
 		break
 	}
-	log.Printf("Successfully connected to NATS server %s", c.Url)
+	log.Printf("Successfully connected to NATS server %s", redactURL(c.Url))
 
 	js, err := jetstream.New(nc)
 	if err != nil {
@@ -98,4 +99,12 @@ func defineOptions(c config.Nats) []nats.Option {
 	}
 
 	return opts
+}
+
+// redactURL removes the password from the NATS URL for logging.
+func redactURL(s string) string {
+	if u, err := nurl.Parse(s); err == nil {
+		return u.Redacted()
+	}
+	return "nats://***"
 }
