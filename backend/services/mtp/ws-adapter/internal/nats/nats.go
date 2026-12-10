@@ -2,6 +2,7 @@ package nats
 
 import (
 	"log"
+	"strings"
 	"time"
 
 	"github.com/OktopUSP/oktopus/backend/services/mtp/ws-adapter/internal/config"
@@ -10,6 +11,9 @@ import (
 )
 
 const (
+	// subjects of the "ws" stream (agent status/info for the adapter service)
+	JETSTREAM_SUBJECT_PREFIX = "ws."
+
 	STREAM_NAME        = "ws"
 	BUCKET_NAME        = "devices-auth"
 	BUCKET_DESCRIPTION = "Devices authentication"
@@ -53,7 +57,7 @@ func StartNatsClient(c config.Nats) (
 		log.Fatalf("Failed to create KeyValue store: %v", err)
 	}
 
-	return kv, publisher(js), subscriber(nc)
+	return kv, publisher(nc, js), subscriber(nc)
 }
 
 func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) error {
@@ -66,11 +70,23 @@ func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) error {
 	}
 }
 
-func publisher(js jetstream.JetStream) func(string, []byte) error {
+// Only subjects that belong to a JetStream stream (ws.usp.v1.* -> stream "ws", created by the adapter
+// service) are published via JetStream. Responses (device.usp.v1.<eid>.api) and Notify (.notify) are not
+// captured by any stream: PublishAsync waited for an ack that never comes (the controller listens with a
+// plain subscription, so there is no "no responders" either). After 4000 outstanding acks every further
+// publish blocked for 200 ms and failed ("stalled with too many outstanding async published messages"):
+// REST responses were lost (504), the read loop no longer got to answer pings and the ws server
+// disconnected the adapter.
+func publisher(nc *nats.Conn, js jetstream.JetStream) func(string, []byte) error {
 	return func(subject string, payload []byte) error {
-		_, err := js.PublishAsync(subject, payload)
+		var err error
+		if strings.HasPrefix(subject, JETSTREAM_SUBJECT_PREFIX) {
+			_, err = js.PublishAsync(subject, payload)
+		} else {
+			err = nc.Publish(subject, payload)
+		}
 		if err != nil {
-			log.Printf("error to send jetstream message: %q", err)
+			log.Printf("error to send nats message on %s: %q", subject, err)
 		}
 		return err
 	}

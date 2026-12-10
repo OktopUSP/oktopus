@@ -58,6 +58,8 @@ type Bridge struct {
 	NewDevQMutex   *sync.Mutex
 	kv             jetstream.KeyValue
 	Ctx            context.Context
+	// serializes writes to the WebSocket (gorilla/websocket does not allow concurrent writers)
+	wsMu sync.Mutex
 }
 
 func NewBridge(p Publisher, s Subscriber, ctx context.Context, w config.Ws, kv jetstream.KeyValue) *Bridge {
@@ -67,6 +69,10 @@ func NewBridge(p Publisher, s Subscriber, ctx context.Context, w config.Ws, kv j
 		Ws:  w,
 		Ctx: ctx,
 		kv:  kv,
+		// create these here instead of in subscribe(): the read loop starts concurrently with
+		// subscribe() and could otherwise access a nil map / nil mutex.
+		NewDeviceQueue: make(map[string]string),
+		NewDevQMutex:   &sync.Mutex{},
 	}
 }
 
@@ -78,23 +84,21 @@ func (b *Bridge) StartBridge(port string, tls bool) {
 			dialer := b.newDialer()
 			wc, _, err := dialer.Dial(url, nil)
 			if err != nil {
-				log.Printf("Error to connect to %s, err: %s", url, err)
+				log.Printf("Error to connect to %s, err: %s", strings.SplitN(url, "?", 2)[0], err)
 				time.Sleep(WS_CONNECTION_RETRY)
 				continue
 			}
-			log.Println("Connected to WS endpoint--> ", url)
+			// do not log the controller token from the query string
+			log.Println("Connected to WS endpoint--> ", strings.SplitN(url, "?", 2)[0])
 			go b.subscribe(wc)
 			go func(wc *websocket.Conn) {
 				for {
 					msgType, wsMsg, err := wc.ReadMessage()
 					if err != nil {
-						if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-							log.Printf("websocket error: %v", err)
-							b.StartBridge(port, tls)
-							return
-						}
-						log.Println("websocket unexpected error:", err)
-						return
+						// Connection to the WS server lost (including a close without status code, 1005):
+						// exit cleanly and let the container restart policy start the adapter again
+						// (reconnect + resubscribe). Before, the adapter stayed disconnected on 1005.
+						log.Fatalf("websocket getrennt, Neustart: %v", err)
 					}
 					if msgType == websocket.TextMessage {
 						b.statusMsgHandler(wsMsg)
@@ -112,7 +116,18 @@ func (b *Bridge) StartBridge(port string, tls bool) {
 						NoSessionContext: &usp_record.NoSessionContextRecord{},
 					}
 					if reflect.TypeOf(record.RecordType) == reflect.TypeOf(noSessionRecord) {
-						if _, ok := b.NewDeviceQueue[device]; ok {
+						// A Notify (e.g. OperationComplete of an asynchronous command) is not a response to a
+						// controller request: do not publish it on .api, see notify.go
+						if msg, n := notifyOf(&record); n != nil {
+							b.notifyHandler(wc, &record, msg, n, wsMsg)
+							continue
+						}
+						// read the map only under the mutex: the NATS callback (*.info) writes to it
+						// concurrently; unprotected, Go aborts with "concurrent map read and map write".
+						b.NewDevQMutex.Lock()
+						_, isNew := b.NewDeviceQueue[device]
+						b.NewDevQMutex.Unlock()
+						if isNew {
 							b.newDeviceMsgHandler(wc, device, wsMsg)
 							continue
 						}
@@ -136,9 +151,6 @@ func (b *Bridge) StartBridge(port string, tls bool) {
 
 func (b *Bridge) subscribe(wc *websocket.Conn) {
 
-	b.NewDeviceQueue = make(map[string]string)
-	b.NewDevQMutex = &sync.Mutex{}
-
 	b.Sub(NATS_WS_ADAPTER_SUBJECT_PREFIX+"*.info", func(msg *nats.Msg) {
 
 		log.Printf("Received message on info subject")
@@ -150,7 +162,7 @@ func (b *Bridge) subscribe(wc *websocket.Conn) {
 		b.NewDeviceQueue[device] = ""
 		b.NewDevQMutex.Unlock()
 
-		err := wc.WriteMessage(websocket.BinaryMessage, msg.Data)
+		err := b.writeWs(wc, msg.Data)
 		if err != nil {
 			log.Printf("send websocket msg error: %q", err)
 			return
@@ -161,7 +173,7 @@ func (b *Bridge) subscribe(wc *websocket.Conn) {
 
 		log.Printf("Received message on api subject")
 
-		err := wc.WriteMessage(websocket.BinaryMessage, msg.Data)
+		err := b.writeWs(wc, msg.Data)
 		if err != nil {
 			log.Printf("send websocket msg error: %q", err)
 			return
@@ -204,6 +216,32 @@ func respondMsg(respond func(data []byte) error, code int, msgData any) {
 	}
 
 	respond([]byte(msg))
+}
+
+// writeWs serializes writes to the WebSocket (NATS callbacks and NotifyResp run concurrently)
+func (b *Bridge) writeWs(wc *websocket.Conn, data []byte) error {
+	b.wsMu.Lock()
+	defer b.wsMu.Unlock()
+	return wc.WriteMessage(websocket.BinaryMessage, data)
+}
+
+// notifyHandler answers with a NotifyResp if requested and publishes the Notify on device.usp.v1.<eid>.notify
+func (b *Bridge) notifyHandler(wc *websocket.Conn, record *usp_record.Record, msg *usp_msg.Msg, n *usp_msg.Notify, wsMsg []byte) {
+	device := record.FromId
+	log.Printf("Notify %s from %s (subscription %q, send_resp=%t)", notifyType(n), device, n.GetSubscriptionId(), n.GetSendResp())
+
+	if n.GetSendResp() {
+		resp, err := notifyResp(record, msg, n)
+		if err != nil {
+			log.Printf("could not build NotifyResp for %s: %v", device, err)
+		} else if err := b.writeWs(wc, resp); err != nil {
+			log.Printf("could not send NotifyResp to %s: %v", device, err)
+		}
+	}
+
+	if err := b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(device)+".notify", wsMsg); err != nil {
+		log.Printf("could not publish Notify from %s on NATS: %v", device, err)
+	}
 }
 
 func (b *Bridge) newDeviceMsgHandler(wc *websocket.Conn, device string, msg []byte) {

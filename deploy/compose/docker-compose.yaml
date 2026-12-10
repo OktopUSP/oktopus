@@ -111,6 +111,7 @@ services:
   ws-adapter:
     image: "oktopusp/ws-adapter"
     container_name: ws-adapter
+    restart: unless-stopped
     depends_on:
       - ws
     env_file:
