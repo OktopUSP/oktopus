@@ -73,10 +73,11 @@ func parseDeviceInfoMsg(sn, subject string, data []byte, mtp db.MTP) db.Device {
 
     var device db.Device
 
-    respBody, isResponse := message.Body.MsgBody.(*usp_msg.Body_Response)
+    body := message.GetBody()
+    respBody, isResponse := body.GetMsgBody().(*usp_msg.Body_Response)
 
     if !isResponse {
-        log.Printf("Ignored message for DeviceInfo: Expected Body_Response but got %T", message.Body.MsgBody)
+        log.Printf("Ignored message for DeviceInfo: Expected Body_Response but got %T", body.GetMsgBody())
         return device
     }
 
