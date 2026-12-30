@@ -2,6 +2,7 @@ package handler
 
 import (
 	"crypto/tls"
+	"encoding/xml"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,5 +100,29 @@ func TestSessionContinuesOverPlainHTTP(t *testing.T) {
 
 	if rec.Code == http.StatusUnauthorized {
 		t.Fatalf("empty POST with the session cookie was rejected with %d", rec.Code)
+	}
+}
+
+// The cwmp:ID of the request is echoed in the InformResponse. Markup in it
+// must come back escaped, and the response must be declared as XML.
+func TestInformResponseEscapesRequestID(t *testing.T) {
+	h := newTestHandler()
+	body := strings.Replace(informBody, ">1</cwmp:ID>", ">a&lt;b xmlns=\"x\"&gt;&amp;100%s</cwmp:ID>", 1)
+	req := httptest.NewRequest(http.MethodPost, "/acs", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+
+	h.CwmpHandler(rec, req)
+
+	if ct := rec.Header().Get("Content-Type"); ct != "text/xml; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want text/xml", ct)
+	}
+	got := rec.Body.String()
+	want := `<cwmp:ID soap:mustUnderstand="1">a&lt;b xmlns=&#34;x&#34;&gt;&amp;100%s</cwmp:ID>`
+	if !strings.Contains(got, want) {
+		t.Fatalf("InformResponse does not contain the escaped ID.\nwant: %s\ngot: %s", want, got)
+	}
+	var parsed struct{}
+	if err := xml.Unmarshal([]byte(got), &parsed); err != nil {
+		t.Fatalf("InformResponse is not well-formed XML: %v", err)
 	}
 }

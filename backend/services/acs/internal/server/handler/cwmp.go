@@ -109,6 +109,7 @@ func (h *Handler) CwmpHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		http.SetCookie(w, &cookie)
 		//data, _ := xml.Marshal(cwmp.InformResponse(envelope.Header.Id))
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
 		fmt.Fprint(w, cwmp.InformResponse(envelope.Header.Id))
 
 	} else if messageType == "TransferComplete" {
