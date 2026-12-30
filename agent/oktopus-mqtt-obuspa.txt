@@ -30,7 +30,9 @@ Device.LocalAgent.Subscription.1.NotifType Event
 Device.LocalAgent.Subscription.1.ReferenceList Device.Boot!
 Device.LocalAgent.Subscription.1.Persistent true
 
-Device.LocalAgent.MTP.1.MQTT.ResponseTopicConfigured "oktopus/usp/v1/controller"
+# The agent's own topic: "oktopus/usp/v1/agent/<EndpointID>", with the EndpointID set above.
+# With MQTT 5.0 the broker sends this topic in the CONNACK. With MQTT 3.1.1 the agent uses the value below.
+Device.LocalAgent.MTP.1.MQTT.ResponseTopicConfigured "oktopus/usp/v1/agent/oktopus-0-mqtt"
 Device.LocalAgent.MTP.1.MQTT.Reference "Device.MQTT.Client.1"
 Device.MQTT.Client.1.BrokerAddress "127.0.0.1"
 Device.MQTT.Client.1.ProtocolVersion "5.0"
