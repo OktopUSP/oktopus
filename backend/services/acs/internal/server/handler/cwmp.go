@@ -90,7 +90,7 @@ func (h *Handler) CwmpHandler(w http.ResponseWriter, r *http.Request) {
 		cookie := http.Cookie{Name: "oktopus", Value: sn, Expires: expiration}
 		http.SetCookie(w, &cookie)
 		//data, _ := xml.Marshal(cwmp.InformResponse(envelope.Header.Id))
-		fmt.Fprintf(w, cwmp.InformResponse(envelope.Header.Id))
+		fmt.Fprint(w, cwmp.InformResponse(envelope.Header.Id))
 
 	} else if messageType == "TransferComplete" {
 
