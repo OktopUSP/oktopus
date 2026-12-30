@@ -9,10 +9,21 @@ import (
 	"oktopUSP/backend/services/acs/internal/auth"
 	"oktopUSP/backend/services/acs/internal/cwmp"
 	"oktopUSP/backend/services/acs/internal/natstoken"
+	"strings"
 	"time"
 
 	"github.com/oleiade/lane"
 )
+
+// isSecureRequest reports whether the CPE reached the ACS over TLS, either
+// directly or through a reverse proxy that terminates TLS and sets
+// X-Forwarded-Proto.
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
 
 func (h *Handler) CwmpHandler(w http.ResponseWriter, r *http.Request) {
 
@@ -87,10 +98,19 @@ func (h *Handler) CwmpHandler(w http.ResponseWriter, r *http.Request) {
 
 		expiration := time.Now().AddDate(0, 0, 1)
 
-		cookie := http.Cookie{Name: "oktopus", Value: sn, Expires: expiration}
+		cookie := http.Cookie{
+			Name:    "oktopus",
+			Value:   sn,
+			Expires: expiration,
+			// The ACS also listens on plain HTTP. A cookie marked Secure is not
+			// sent back over plain HTTP, which would end the CWMP session right
+			// after the Inform, so the flag follows the incoming connection.
+			Secure: isSecureRequest(r),
+		}
 		http.SetCookie(w, &cookie)
 		//data, _ := xml.Marshal(cwmp.InformResponse(envelope.Header.Id))
-		fmt.Fprintf(w, cwmp.InformResponse(envelope.Header.Id))
+		w.Header().Set("Content-Type", "text/xml; charset=utf-8")
+		fmt.Fprint(w, cwmp.InformResponse(envelope.Header.Id))
 
 	} else if messageType == "TransferComplete" {
 

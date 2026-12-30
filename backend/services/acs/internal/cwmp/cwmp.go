@@ -1,6 +1,7 @@
 package cwmp
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/xml"
 	"fmt"
@@ -141,7 +142,11 @@ type DeviceID struct {
 func InformResponse(mustUnderstand string) string {
 	mustUnderstandHeader := ""
 	if mustUnderstand != "" {
-		mustUnderstandHeader = `<cwmp:ID soap:mustUnderstand="1">` + mustUnderstand + `</cwmp:ID>`
+		// The ID comes from the CPE request; escape it so it cannot add markup
+		// to the response.
+		var id bytes.Buffer
+		xml.EscapeText(&id, []byte(mustUnderstand))
+		mustUnderstandHeader = `<cwmp:ID soap:mustUnderstand="1">` + id.String() + `</cwmp:ID>`
 	}
 
 	return `<?xml version="1.0" encoding="UTF-8"?>
