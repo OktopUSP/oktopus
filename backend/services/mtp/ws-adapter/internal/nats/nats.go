@@ -2,6 +2,7 @@ package nats
 
 import (
 	"log"
+	"strings"
 	"time"
 
 	"github.com/OktopUSP/oktopus/backend/services/mtp/ws-adapter/internal/config"
@@ -10,6 +11,9 @@ import (
 )
 
 const (
+	// subjects captured by the "ws" stream, created by the adapter service
+	JETSTREAM_SUBJECT_PREFIX = "ws."
+
 	STREAM_NAME        = "ws"
 	BUCKET_NAME        = "devices-auth"
 	BUCKET_DESCRIPTION = "Devices authentication"
@@ -18,7 +22,7 @@ const (
 func StartNatsClient(c config.Nats) (
 	jetstream.KeyValue,
 	func(string, []byte) error,
-	func(string, func(*nats.Msg)) error,
+	func(string, func(*nats.Msg)) (func() error, error),
 ) {
 
 	var (
@@ -53,24 +57,33 @@ func StartNatsClient(c config.Nats) (
 		log.Fatalf("Failed to create KeyValue store: %v", err)
 	}
 
-	return kv, publisher(js), subscriber(nc)
+	return kv, publisher(nc, js), subscriber(nc)
 }
 
-func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) error {
-	return func(subject string, handler func(*nats.Msg)) error {
-		_, err := nc.Subscribe(subject, handler)
+func subscriber(nc *nats.Conn) func(string, func(*nats.Msg)) (func() error, error) {
+	return func(subject string, handler func(*nats.Msg)) (func() error, error) {
+		sub, err := nc.Subscribe(subject, handler)
 		if err != nil {
 			log.Printf("error to subscribe to subject %s error: %q", subject, err)
+			return nil, err
 		}
-		return err
+		return sub.Unsubscribe, nil
 	}
 }
 
-func publisher(js jetstream.JetStream) func(string, []byte) error {
+// publisher uses JetStream only for the subjects of the "ws" stream. The responses of the agents
+// (device.usp.v1.<eid>.api) are not captured by any stream, so PublishAsync would wait for an ack that
+// never arrives: after 4000 outstanding acks every publish blocks for 200 ms and fails.
+func publisher(nc *nats.Conn, js jetstream.JetStream) func(string, []byte) error {
 	return func(subject string, payload []byte) error {
-		_, err := js.PublishAsync(subject, payload)
+		var err error
+		if strings.HasPrefix(subject, JETSTREAM_SUBJECT_PREFIX) {
+			_, err = js.PublishAsync(subject, payload)
+		} else {
+			err = nc.Publish(subject, payload)
+		}
 		if err != nil {
-			log.Printf("error to send jetstream message: %q", err)
+			log.Printf("error to send nats message on %s: %q", subject, err)
 		}
 		return err
 	}

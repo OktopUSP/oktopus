@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"fmt"
 	"github.com/OktopUSP/oktopus/backend/services/mtp/ws-adapter/internal/natstoken"
 	"log"
 	"net"
@@ -27,7 +28,12 @@ const (
 	NATS_WS_SUBJECT_PREFIX         = "ws.usp.v1."
 	NATS_WS_ADAPTER_SUBJECT_PREFIX = "ws-adapter.usp.v1."
 	DEVICE_SUBJECT_PREFIX          = "device.usp.v1."
-	WS_CONNECTION_RETRY            = 10 * time.Second
+
+	// delay between two attempts to connect to the websocket server, doubled after each one
+	WS_RETRY_MIN = 1 * time.Second
+	WS_RETRY_MAX = 30 * time.Second
+
+	WS_HANDSHAKE_TIMEOUT = 10 * time.Second
 )
 
 const (
@@ -46,9 +52,22 @@ type deviceStatus struct {
 }
 
 type (
-	Publisher  func(string, []byte) error
-	Subscriber func(string, func(*nats.Msg)) error
+	Publisher func(string, []byte) error
+	// Subscriber returns the function that ends the subscription
+	Subscriber func(string, func(*nats.Msg)) (func() error, error)
 )
+
+// wsConn serializes the writes, a websocket.Conn supports only one concurrent writer
+type wsConn struct {
+	*websocket.Conn
+	mu sync.Mutex
+}
+
+func (c *wsConn) write(data []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.WriteMessage(websocket.BinaryMessage, data)
+}
 
 type Bridge struct {
 	Pub            Publisher
@@ -67,128 +86,189 @@ func NewBridge(p Publisher, s Subscriber, ctx context.Context, w config.Ws, kv j
 		Ws:  w,
 		Ctx: ctx,
 		kv:  kv,
+
+		NewDeviceQueue: make(map[string]string),
+		NewDevQMutex:   &sync.Mutex{},
 	}
 }
 
+// StartBridge keeps a connection to the websocket server: whenever it cannot be established or is
+// lost, for whatever reason, it connects and subscribes again.
 func (b *Bridge) StartBridge(port string, tls bool) {
 
 	go func(port string, tls bool) {
+		retry := WS_RETRY_MIN
 		for {
-			url := b.urlBuild(tls, port)
-			dialer := b.newDialer()
-			wc, _, err := dialer.Dial(url, nil)
-			if err != nil {
-				log.Printf("Error to connect to %s, err: %s", url, err)
-				time.Sleep(WS_CONNECTION_RETRY)
-				continue
+			connectedAt, err := b.connectAndServe(port, tls)
+
+			// start over with short delays only after a connection that was stable for a while,
+			// otherwise a server that accepts and closes right away would be hammered
+			if !connectedAt.IsZero() && time.Since(connectedAt) > WS_RETRY_MAX {
+				retry = WS_RETRY_MIN
 			}
-			log.Println("Connected to WS endpoint--> ", url)
-			go b.subscribe(wc)
-			go func(wc *websocket.Conn) {
-				for {
-					msgType, wsMsg, err := wc.ReadMessage()
-					if err != nil {
-						if websocket.IsCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-							log.Printf("websocket error: %v", err)
-							b.StartBridge(port, tls)
-							return
-						}
-						log.Println("websocket unexpected error:", err)
-						return
-					}
-					if msgType == websocket.TextMessage {
-						b.statusMsgHandler(wsMsg)
-						continue
-					}
-
-					var record usp_record.Record
-					err = proto.Unmarshal(wsMsg, &record)
-					if err != nil {
-						log.Println(err)
-					}
-					device := record.FromId
-
-					noSessionRecord := &usp_record.Record_NoSessionContext{
-						NoSessionContext: &usp_record.NoSessionContextRecord{},
-					}
-					if reflect.TypeOf(record.RecordType) == reflect.TypeOf(noSessionRecord) {
-						if _, ok := b.NewDeviceQueue[device]; ok {
-							b.newDeviceMsgHandler(wc, device, wsMsg)
-							continue
-						}
-						log.Println("Handle api request")
-						var msg usp_msg.Msg
-						err = proto.Unmarshal(record.GetNoSessionContext().Payload, &msg)
-						if err != nil {
-							log.Println(err)
-							continue
-						}
-						b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(device)+".api", wsMsg)
-						continue
-					}
-
-				}
-			}(wc)
-			break
+			log.Printf("websocket connection lost or not established: %v, next attempt in %s", err, retry)
+			time.Sleep(retry)
+			retry = nextRetry(retry)
 		}
 	}(port, tls)
 }
 
-func (b *Bridge) subscribe(wc *websocket.Conn) {
+// nextRetry doubles the delay between two connection attempts up to WS_RETRY_MAX
+func nextRetry(d time.Duration) time.Duration {
+	return min(2*d, WS_RETRY_MAX)
+}
 
-	b.NewDeviceQueue = make(map[string]string)
-	b.NewDevQMutex = &sync.Mutex{}
+// connectAndServe connects to the websocket server, subscribes to the NATS subjects and handles the
+// messages from the server until the connection is lost. It returns when the connection was
+// established (zero if it was not) and why it ended.
+func (b *Bridge) connectAndServe(port string, tls bool) (time.Time, error) {
+	url, err := b.urlBuild(tls, port)
+	if err != nil {
+		return time.Time{}, err
+	}
+	// the query string contains the controller token, do not log it
+	endpoint := strings.SplitN(url, "?", 2)[0]
 
-	b.Sub(NATS_WS_ADAPTER_SUBJECT_PREFIX+"*.info", func(msg *nats.Msg) {
+	dialer := b.newDialer()
+	conn, _, err := dialer.Dial(url, nil)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("connect to %s: %w", endpoint, err)
+	}
+	defer conn.Close()
+	connectedAt := time.Now()
+	log.Println("Connected to WS endpoint--> ", endpoint)
 
-		log.Printf("Received message on info subject")
+	// requests sent over the previous connection are not answered anymore
+	b.NewDevQMutex.Lock()
+	clear(b.NewDeviceQueue)
+	b.NewDevQMutex.Unlock()
 
-		subj := strings.Split(msg.Subject, ".")
-		device := natstoken.Decode(subj[len(subj)-2])
+	unsubscribe, err := b.subscribe(&wsConn{Conn: conn})
+	defer unsubscribe()
+	if err != nil {
+		return connectedAt, err
+	}
 
+	for {
+		msgType, wsMsg, err := conn.ReadMessage()
+		if err != nil {
+			return connectedAt, err
+		}
+		b.wsMsgHandler(msgType, wsMsg)
+	}
+}
+
+func (b *Bridge) wsMsgHandler(msgType int, wsMsg []byte) {
+	if msgType == websocket.TextMessage {
+		b.statusMsgHandler(wsMsg)
+		return
+	}
+
+	var record usp_record.Record
+	err := proto.Unmarshal(wsMsg, &record)
+	if err != nil {
+		log.Println(err)
+	}
+	device := record.FromId
+
+	noSessionRecord := &usp_record.Record_NoSessionContext{
+		NoSessionContext: &usp_record.NoSessionContextRecord{},
+	}
+	if reflect.TypeOf(record.RecordType) == reflect.TypeOf(noSessionRecord) {
+		// the NATS callback (*.info) writes to the map concurrently
 		b.NewDevQMutex.Lock()
-		b.NewDeviceQueue[device] = ""
+		_, isNew := b.NewDeviceQueue[device]
 		b.NewDevQMutex.Unlock()
-
-		err := wc.WriteMessage(websocket.BinaryMessage, msg.Data)
-		if err != nil {
-			log.Printf("send websocket msg error: %q", err)
+		if isNew {
+			b.newDeviceMsgHandler(device, wsMsg)
 			return
 		}
-	})
-
-	b.Sub(NATS_WS_ADAPTER_SUBJECT_PREFIX+"*.api", func(msg *nats.Msg) {
-
-		log.Printf("Received message on api subject")
-
-		err := wc.WriteMessage(websocket.BinaryMessage, msg.Data)
+		log.Println("Handle api request")
+		var msg usp_msg.Msg
+		err = proto.Unmarshal(record.GetNoSessionContext().Payload, &msg)
 		if err != nil {
-			log.Printf("send websocket msg error: %q", err)
+			log.Println(err)
 			return
 		}
-	})
+		b.Pub(DEVICE_SUBJECT_PREFIX+natstoken.Encode(device)+".api", wsMsg)
+	}
+}
 
-	b.Sub(NATS_WS_ADAPTER_SUBJECT_PREFIX+"rtt", func(msg *nats.Msg) {
+// subscribe forwards the messages for the agents to wc. The returned function ends the subscriptions
+// and must be called once wc is no longer used, also if an error is returned.
+func (b *Bridge) subscribe(wc *wsConn) (unsubscribe func(), err error) {
 
-		log.Printf("Received message on rtt subject")
-
-		conn, err := net.Dial("tcp", b.Ws.Addr+b.Ws.Port)
-		if err != nil {
-			respondMsg(msg.Respond, 500, err.Error())
-			return
+	var subs []func() error
+	unsubscribe = func() {
+		for _, unsub := range subs {
+			if err := unsub(); err != nil {
+				log.Printf("unsubscribe error: %q", err)
+			}
 		}
-		defer conn.Close()
+	}
 
-		info, err := tcpInfo(conn.(*net.TCPConn))
+	handlers := []struct {
+		subject string
+		handler func(*nats.Msg)
+	}{
+		{"*.info", func(msg *nats.Msg) { b.infoHandler(wc, msg) }},
+		{"*.api", func(msg *nats.Msg) { b.apiHandler(wc, msg) }},
+		{"rtt", b.rttHandler},
+	}
+	for _, h := range handlers {
+		unsub, err := b.Sub(NATS_WS_ADAPTER_SUBJECT_PREFIX+h.subject, h.handler)
 		if err != nil {
-			respondMsg(msg.Respond, 500, err.Error())
-			return
+			return unsubscribe, fmt.Errorf("subscribe to %s: %w", h.subject, err)
 		}
-		rtt := time.Duration(info.Rtt) * time.Microsecond
+		subs = append(subs, unsub)
+	}
+	return unsubscribe, nil
+}
 
-		respondMsg(msg.Respond, 200, rtt/1000)
+func (b *Bridge) infoHandler(wc *wsConn, msg *nats.Msg) {
 
-	})
+	log.Printf("Received message on info subject")
+
+	subj := strings.Split(msg.Subject, ".")
+	device := natstoken.Decode(subj[len(subj)-2])
+
+	b.NewDevQMutex.Lock()
+	b.NewDeviceQueue[device] = ""
+	b.NewDevQMutex.Unlock()
+
+	if err := wc.write(msg.Data); err != nil {
+		log.Printf("send websocket msg error: %q", err)
+	}
+}
+
+func (b *Bridge) apiHandler(wc *wsConn, msg *nats.Msg) {
+
+	log.Printf("Received message on api subject")
+
+	if err := wc.write(msg.Data); err != nil {
+		log.Printf("send websocket msg error: %q", err)
+	}
+}
+
+func (b *Bridge) rttHandler(msg *nats.Msg) {
+
+	log.Printf("Received message on rtt subject")
+
+	conn, err := net.Dial("tcp", b.Ws.Addr+b.Ws.Port)
+	if err != nil {
+		respondMsg(msg.Respond, 500, err.Error())
+		return
+	}
+	defer conn.Close()
+
+	info, err := tcpInfo(conn.(*net.TCPConn))
+	if err != nil {
+		respondMsg(msg.Respond, 500, err.Error())
+		return
+	}
+	rtt := time.Duration(info.Rtt) * time.Microsecond
+
+	respondMsg(msg.Respond, 200, rtt/1000)
 }
 
 func respondMsg(respond func(data []byte) error, code int, msgData any) {
@@ -206,7 +286,7 @@ func respondMsg(respond func(data []byte) error, code int, msgData any) {
 	respond([]byte(msg))
 }
 
-func (b *Bridge) newDeviceMsgHandler(wc *websocket.Conn, device string, msg []byte) {
+func (b *Bridge) newDeviceMsgHandler(device string, msg []byte) {
 	log.Printf("New device %s response", device)
 	b.Pub(NATS_WS_SUBJECT_PREFIX+natstoken.Encode(device)+".info", msg)
 
@@ -225,7 +305,7 @@ func (b *Bridge) statusMsgHandler(wsMsg []byte) {
 	b.Pub(NATS_WS_SUBJECT_PREFIX+natstoken.Encode(deviceStatus.Eid)+".status", []byte(deviceStatus.Status))
 }
 
-func (b *Bridge) urlBuild(tls bool, port string) string {
+func (b *Bridge) urlBuild(tls bool, port string) (string, error) {
 	prefix := "ws://"
 	if tls {
 		prefix = "wss://"
@@ -233,17 +313,20 @@ func (b *Bridge) urlBuild(tls bool, port string) string {
 
 	wsUrl := prefix + b.Ws.Addr + port + b.Ws.Route
 
-	token, _ := b.kv.Get(b.Ctx, "oktopusController")
-
 	if b.Ws.AuthEnable {
+		token, err := b.kv.Get(b.Ctx, "oktopusController")
+		if err != nil {
+			return "", fmt.Errorf("get controller token: %w", err)
+		}
 		wsUrl = wsUrl + "?token=" + string(token.Value())
 	}
 
-	return wsUrl
+	return wsUrl, nil
 }
 
 func (b *Bridge) newDialer() websocket.Dialer {
 	return websocket.Dialer{
+		HandshakeTimeout: WS_HANDSHAKE_TIMEOUT,
 		TLSClientConfig: &tls.Config{
 			InsecureSkipVerify: b.Ws.SkipTlsVerify,
 		},
